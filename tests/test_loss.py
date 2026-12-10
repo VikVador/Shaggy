@@ -1,10 +1,11 @@
-r"""Tests for Shaggy losses: loss_reconstruction, loss_geometry_embedding, loss_crps."""
+r"""Tests for Shaggy losses: loss_reconstruction, loss_geometry_embedding, loss_crps, DynamicLoss."""
 
 import pytest
 import torch
 import torch.nn as nn
 
 from shaggy.loss import (
+    DynamicLoss,
     loss_continuous_ranked_probability_score,
     loss_geometry_embedding,
     loss_reconstruction,
@@ -273,3 +274,41 @@ def test_loss_geometry_embedding_single_sample() -> None:
     r"""Determines if a batch with nothing to pair is rejected, instead of returning NaN."""
     with pytest.raises(AssertionError, match="at least 2 samples"):
         loss_geometry_embedding(torch.randn(1, 6), torch.randn(1, 3))
+
+
+# --- DynamicLoss ---
+
+
+def test_dynamic_loss_typical() -> None:
+    r"""Determines if the weights move towards the inverse errors, so that a small error ends up weighing more."""
+
+    loss = DynamicLoss((2,), window=1, cap=100.0)
+    target = torch.zeros(1, 2, 4, 4)
+    input = torch.zeros(1, 2, 4, 4, requires_grad=True)
+    with torch.no_grad():
+        input[:, 0] = 1.0  # Error 1 on the first channel
+        input[:, 1] = 0.5  # Error 0.25 on the second channel
+
+    assert loss(input, target).item() == pytest.approx(0.625)  # Equal weights at first
+    assert torch.allclose(
+        loss.weights, torch.tensor([1.0, 4.0])
+    )  # Window 1, the inverse errors at once
+    assert loss(input, target).item() == pytest.approx(0.4)  # (0.4 * 1 + 1.6 * 0.25) / 2
+
+
+def test_dynamic_loss_edge() -> None:
+    r"""Determines if a masked channel is left out, the ratio capped, the factors applied and the validation frozen."""
+
+    mask = torch.ones(1, 3, 4, 4)
+    mask[:, 2] = 0  # The third level of every variable is masked (1, Z, Y, X)
+    loss = DynamicLoss((1, 3), window=1, cap=2.0, factors=torch.tensor([[2.0]]))
+    target = torch.zeros(1, 1, 3, 4, 4)
+    input = torch.ones(1, 1, 3, 4, 4)
+    input[:, :, 1] = 0.1  # Error 0.01, an inverse 100 times larger than the first level
+
+    with torch.no_grad():
+        assert loss(input, target, mask).item() == pytest.approx(2 * (1 + 0.01) / 2)
+    assert torch.equal(loss.weights, torch.ones(1, 3))
+
+    assert torch.isfinite(loss(input.requires_grad_(), target, mask))
+    assert (loss.weights[0, 1] / loss.weights[0, 0]).item() == pytest.approx(2.0)
