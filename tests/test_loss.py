@@ -290,9 +290,9 @@ def test_dynamic_loss_typical() -> None:
         input[:, 1] = 0.5  # Error 0.25 on the second channel
 
     assert loss(input, target).item() == pytest.approx(0.625)  # Equal weights at first
-    assert torch.allclose(
-        loss.weights, torch.tensor([1.0, 4.0])
-    )  # Window 1, the inverse errors at once
+
+    # Window 1, the inverse errors at once
+    assert torch.allclose(loss.weights, torch.tensor([1.0, 4.0]))
     assert loss(input, target).item() == pytest.approx(0.4)  # (0.4 * 1 + 1.6 * 0.25) / 2
 
 

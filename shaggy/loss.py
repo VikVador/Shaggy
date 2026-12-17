@@ -172,7 +172,7 @@ class DynamicLoss(nn.Module):
         loss = (weights * error)[valid].mean()
 
         if torch.is_grad_enabled():
-            self.update(error.detach(), valid)
+            self.update(error.detach().clone(), valid)
 
         return loss
 
