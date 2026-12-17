@@ -109,7 +109,7 @@ Shaggy is organized in a few sub-packages.
 
 * :mod:`shaggy.layers` holds the building blocks of the models: a modulated RMS normalization and (convolutional) residual blocks, with optional gradient checkpointing.
 * :mod:`shaggy.models` holds the models. Today, the autoencoders: a base :class:`~shaggy.models.AutoEncoder` class, convolutional encoders and decoders assembled into a :class:`~shaggy.models.ConvAE`, and a :class:`~shaggy.models.FusionAE` combining several trained encoder-decoder pairs.
-* :mod:`shaggy.loss` holds the training losses: reconstruction, Gromov-Monge embedding (GME) and continuous ranked probability score (CRPS).
+* :mod:`shaggy.loss` holds the training losses: reconstruction, Gromov-Monge embedding (GME), continuous ranked probability score (CRPS) and the dynamic loss of Samudra 2.
 * :mod:`shaggy.optimizers` holds the SOAP, Muon and HybridMA optimizers, as well as a safe gradient step.
 * :mod:`shaggy.schedulers` holds the learning rate schedulers: a linear warmup followed by a cosine decay.
 * :mod:`shaggy.distributed` sets up a training on several processes launched with ``torchrun``, and averages values across them.
