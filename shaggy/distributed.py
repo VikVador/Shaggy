@@ -13,9 +13,14 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from torch import Tensor
-from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel as DDP
+
+# PyTorch before 2.6 only has FSDP2 under its former name
+try:
+    from torch.distributed.fsdp import fully_shard
+except ImportError:
+    from torch.distributed._composable.fsdp import fully_shard
 
 
 def reduce_mean(
