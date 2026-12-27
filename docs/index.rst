@@ -77,30 +77,29 @@ Trained models are saved with their configuration, and rebuilt from it.
 
     autoencoder = load("runs/cae", create_ConvAE)
 
-The same loop scales to many GPUs when launched with `torchrun <https://pytorch.org/docs/stable/elastic/run.html>`_. Shaggy sets up the processes, schedules the learning rate, cycles over the data and saves the state of the training, so that a job can stop and resume.
+The whole training also comes ready to use, on one GPU or many when launched with `torchrun <https://pytorch.org/docs/stable/elastic/run.html>`_: the model is copied on each GPU (DDP) or its weights are split between them (FSDP, ``"sharding": True``). The loop accumulates gradients, keeps an average of the weights (EMA), validates on fixed samples, stops once the validation no longer moves, and saves its state so that the next job resumes where the last one stopped.
 
 .. code-block:: python
 
     from pathlib import Path
 
-    from shaggy.dataloader import infinite_dataloader
-    from shaggy.distributed import reduce_mean, setup_distributed
+    from shaggy.distributed import setup_distributed
     from shaggy.schedulers import warmup_cosine_decay
-    from shaggy.training import save_state
+    from shaggy.training import train
 
     rank, local_rank, world_size, device, is_distributed = setup_distributed()
 
-    scheduler = warmup_cosine_decay(
-        optimizer, lr_start=1e-5, lr_peak=1e-3, lr_end=1e-5, warmup_steps=1_000, total_steps=50_000
+    train(
+        model=autoencoder.to(device),
+        datasets=[dataset_training, dataset_validation],
+        loss_training=lambda model, x, update: loss_reconstruction(model(x)[1], x),
+        validation=lambda model, x: {"Loss": loss_reconstruction(model(x)[1], x).item()},
+        optimizer=lambda parameters: SOAP(parameters, lr=1e-3),
+        scheduler=lambda optimizer: warmup_cosine_decay(optimizer, 1e-5, 1e-3, 1e-5, 1_000, 50_000),
+        config=config_training,  # batch sizes, steps, EMA, stopping rule, sharding: see train
+        path=Path("runs/cae"),
+        config_model=config,
     )
-
-    for step, x in enumerate(infinite_dataloader(train_loader, batches=50_000, is_distributed=is_distributed)):
-        ...  # forward, backward and safe_gradient_step, as above
-        scheduler.step()
-
-        if step % 1_000 == 0:
-            mean_loss = reduce_mean(loss.item(), device)  # averaged over every process
-            save_state(Path("runs/cae/state.pt"), {"model": autoencoder.state_dict(), "step": step})
 
 Overview
 --------
@@ -112,9 +111,9 @@ Shaggy is organized in a few sub-packages.
 * :mod:`shaggy.loss` holds the training losses: reconstruction, Gromov-Monge embedding (GME), continuous ranked probability score (CRPS) and the dynamic loss of Samudra 2.
 * :mod:`shaggy.optimizers` holds the SOAP, Muon and HybridMA optimizers, as well as a safe gradient step.
 * :mod:`shaggy.schedulers` holds the learning rate schedulers: a linear warmup followed by a cosine decay.
-* :mod:`shaggy.distributed` sets up a training on several processes launched with ``torchrun``, and averages values across them.
-* :mod:`shaggy.dataloader` cycles over a dataloader for a given number of batches, and picks fixed samples of a dataset.
-* :mod:`shaggy.training` saves and loads the state of a training, and tells when its loss stopped improving.
+* :mod:`shaggy.distributed` sets up a training on several processes launched with ``torchrun``, copies or splits a model between them, gathers its weights and averages values across them.
+* :mod:`shaggy.dataloader` builds the training and validation dataloaders of each process, cycles over a dataloader for a given number of batches, and picks fixed samples of a dataset.
+* :mod:`shaggy.training` holds the training loop, with its averaged weights, its stopping rules and its saved states.
 * :mod:`shaggy.tools` saves and loads models with their configuration.
 
 For more information, check out the :doc:`tutorials <../tutorials>` or the :doc:`API <../api>`.
