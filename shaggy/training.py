@@ -17,7 +17,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from omegaconf import OmegaConf
 from pathlib import Path
@@ -115,6 +115,29 @@ def averaged_weights(
                 p.copy_(b)
 
 
+def write_files(files: dict[Path, Any]) -> None:
+    r"""Write objects next to their target files, which stay untouched until rename_files.
+
+    Arguments:
+        files : Object to save in each target file.
+    """
+
+    for path, content in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(content, path.with_suffix(".tmp"))
+
+
+def rename_files(paths: Iterable[Path]) -> None:
+    r"""Put the files written by write_files in place of their target files.
+
+    Arguments:
+        paths : Target files.
+    """
+
+    for path in paths:
+        path.with_suffix(".tmp").rename(path)
+
+
 def save_state(path: Path, state: dict[str, Any]) -> None:
     r"""Save the state of a training, without ever leaving a partial file if the job stops meanwhile.
 
@@ -123,10 +146,8 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
         state : State of the training.
     """
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    torch.save(state, temporary)
-    temporary.rename(path)
+    write_files({path: state})
+    rename_files([path])
 
 
 def load_state(path: Path, device: torch.device) -> dict[str, Any]:
@@ -144,7 +165,7 @@ def load_state(path: Path, device: torch.device) -> dict[str, Any]:
 
 
 def save_weights(weights: dict[str, Tensor], config: Optional[dict[str, Any]], path: Path) -> None:
-    r"""Save the weights of a model and its configuration in a folder, as shaggy.tools.save.
+    r"""Save the weights of a model and its configuration in a folder, without ever leaving a partial file.
 
     Arguments:
         weights : State of the model.
@@ -155,7 +176,7 @@ def save_weights(weights: dict[str, Tensor], config: Optional[dict[str, Any]], p
     path.mkdir(parents=True, exist_ok=True)
     if config is not None:
         OmegaConf.save(config, path / "config.yml")
-    torch.save(weights, path / "model.pth")
+    save_state(path / "model.pth", weights)
 
 
 def write_row(path: Path, row: dict[str, float]) -> None:
@@ -249,8 +270,10 @@ def train(
         state, folder_resumed = load_state(folder / "state.pt", device), folder
         if state["finished"]:
             return
-        weights = torch.load(folder / "model.pth", map_location=device, weights_only=True)
+        # The weights are read on the CPU, so that no copy of them stays on the GPU during the training
+        weights = torch.load(folder / "model.pth", map_location="cpu", weights_only=True)
         getattr(model, "_orig_mod", model).load_state_dict(weights)
+        del weights
     elif resume is not None:
         state, folder_resumed = load_state(resume / "state.pt", device), resume
         state = {"optimizer": state["optimizer"], "scheduler": state["scheduler"]}
@@ -285,15 +308,16 @@ def train(
     decay = t.get("ema_decay")
     average = None if decay is None else [p.detach().clone() for p in parameters]
     if average is not None and is_continued:
-        saved = torch.load(folder / "ema.pth", map_location=device, weights_only=True)
+        saved = torch.load(folder / "ema.pth", map_location="cpu", weights_only=True)
         with torch.no_grad():
             for name, a in zip(names, average, strict=True):
-                full = saved[name].to(a.dtype)
+                full = saved[name].to(a.device, a.dtype)
                 a.copy_(
                     distribute_tensor(full, a.device_mesh, a.placements)
                     if isinstance(a, DTensor)
                     else full
                 )
+        del saved, full
 
     # The learning rate schedule, the moments of the optimizer and the other states come back with a state
     if state is not None:
@@ -454,25 +478,31 @@ def train(
             if average is not None:
                 with averaged_weights(parameters, average):
                     weights_average = gather_weights(raw_model)
+            files = {}
             if sharding:
-                save_state(folder / f"optimizer-{rank}.pt", optimizer.state_dict())
+                files[folder / f"optimizer-{rank}.pt"] = optimizer.state_dict()
             if rank == 0:
-                save_weights(weights, config_model, folder)
+                files[folder / "model.pth"] = weights
                 if average is not None:
-                    torch.save(weights_average, folder / "ema.pth")
-                save_state(
-                    folder / "state.pt",
-                    {
-                        "optimizer_step": optimizer_step,
-                        "optimizer": None if sharding else optimizer.state_dict(),
-                        "scheduler": scheduler.state_dict(),
-                        "history": history,
-                        "loss_validation_best": loss_validation_best,
-                        "training_time": time_previous + time.time() - time_start,
-                        "finished": is_last,
-                        **{key: module.state_dict() for key, module in modules.items()},
-                    },
-                )
+                    files[folder / "ema.pth"] = weights_average
+                files[folder / "state.pt"] = {
+                    "optimizer_step": optimizer_step,
+                    "optimizer": None if sharding else optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "history": history,
+                    "loss_validation_best": loss_validation_best,
+                    "training_time": time_previous + time.time() - time_start,
+                    "finished": is_last,
+                    **{key: module.state_dict() for key, module in modules.items()},
+                }
+
+            # Every file is complete before any is renamed: a job stopped meanwhile resumes from its previous state
+            write_files(files)
+            if is_distributed:
+                dist.barrier()
+            rename_files(files)
+            if rank == 0 and config_model is not None:
+                OmegaConf.save(config_model, folder / "config.yml")
 
             # No process starts the next updates before the state of this one is complete
             if is_distributed:

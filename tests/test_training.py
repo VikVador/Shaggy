@@ -287,6 +287,35 @@ def test_train_resumes_exactly(tmp_path: Path) -> None:
         assert [int(row["update"]) for row in csv.DictReader(file)] == [10, 20, 30]
 
 
+def test_train_resumes_after_interrupted_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r"""Determines if a training stopped while it writes its state resumes from the previous state, as if never stopped."""
+
+    run(tmp_path / "whole")
+    write = torch.save
+
+    def interrupted(content: Any, path: Path) -> None:
+        # The second state, of update 20, stops in the middle of the file of the averaged weights
+        if path.parent.name == "last" and path.stem == "ema" and path.with_suffix(".pth").exists():
+            path.write_bytes(b"partial")
+            raise KeyboardInterrupt
+        write(content, path)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(torch, "save", interrupted)
+        run(tmp_path / "resumed")
+    state = load_state(tmp_path / "resumed" / "last" / "state.pt", torch.device("cpu"))
+    assert state["optimizer_step"] == 10
+
+    run(tmp_path / "resumed")
+
+    for name in ("model.pth", "ema.pth"):
+        whole = torch.load(tmp_path / "whole" / "last" / name, weights_only=True)
+        resumed = torch.load(tmp_path / "resumed" / "last" / name, weights_only=True)
+        assert all(torch.allclose(whole[k], resumed[k], atol=1e-6) for k in whole)
+
+
 @pytest.mark.parametrize("sharding", [False, True])
 def test_train_distributed(tmp_path: Path, sharding: bool) -> None:
     r"""Determines if two processes, copying (DDP) or splitting (FSDP) the weights, train as a single one."""
